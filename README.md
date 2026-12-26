@@ -34,7 +34,7 @@ Pressing 「写日志并压缩」 (Write log and compact):
 1. Submits a prompt asking Claude to write a work log with the bundled `work-log-share` skill, into the project's existing log folder or `logs/`. The log ends with a `## 恢复会话` (Resume session) section that can be pasted into a fresh session, and the answer ends with a `CONTEXT-GUARD` block naming the log path, the goal and what is left.
 2. When that turn ends, checks the block and checks that the file exists and was written after you pressed the button. If either check fails, it stops and tells you why. It does not compact.
 3. Compacts, telling the summarizer the log's absolute path, the goal and the open items, so the summary keeps a pointer to the log.
-4. After compaction, sends the log's `## 恢复会话` section as your next message, ending with "confirm the state, then carry on with the plan; stop for me only when the plan is done or a decision is mine". Work picks up by itself, and the session waits only when there is nothing left to do. The band shows the log path as a clickable link. Turn this off with `/context-guard resume off`.
+4. After compaction, sends the `## 恢复会话` section this turn added to the log as your next message, with the goal reported before the compaction on top. If the log on disk does not match what was just written, it sends a pointer to the log instead, so an older handoff in the same file is never resumed by mistake. The message ends with "confirm the state, then carry on with the plan; stop for me only when the plan is done or a decision is mine". Work picks up by itself, and the session waits only when there is nothing left to do. The band shows the log path as a clickable link. Turn this off with `/context-guard resume off`.
 
 In the CLI it compacts through the mod API. In Claude Desktop, where that call is not available, it queues `/compact` with the same instructions instead, and the compaction runs when the session is idle.
 
@@ -54,7 +54,7 @@ You can also use it on its own: ask Claude to "use work-log-share to write a wor
 ## Privacy and safety
 
 - No network calls of its own and no hidden model calls. It only sends messages into your current session (the log prompt when you press the button, and the resume prompt after compaction) and uses Claude Code's own compaction.
-- The only files it touches are the log it asked for: it checks that the file exists and reads its `## 恢复会话` section. It writes no files itself.
+- The only files it touches are the log it asked for: it checks that the file exists and reads the `## 恢复会话` section that was just added. It writes no files itself. While a log is being written it also looks at the result of Claude's Write and Edit calls in that turn, to tell the newly added part from what was already in the file.
 - `claude plugin validate .` lists every API call the mod makes, so you can check this yourself before installing.
 - Settings are stored locally by Claude Code's plugin store.
 

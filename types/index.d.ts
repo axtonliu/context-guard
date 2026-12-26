@@ -1,6 +1,9 @@
 /** Where the guard stands in its log-then-compact flow. */
 export type Phase = 'idle' | 'logging' | 'compacting'
 
+/** Text appended by a successful write in the active log turn. Offsets count JS string units. */
+export type LogAppend = { path: string; offset: number; text: string }
+
 /** What the band draws: the last reading and the flow's progress. */
 export type GuardView = {
   /** The context window's fill after the last main-loop turn, or null before one. */
@@ -24,8 +27,12 @@ export type GuardView = {
   isError: boolean
   /** The log path the last flow wrote. */
   logPath: string | null
+  /** Absent on flows started by older plugin versions. */
+  logAppend?: LogAppend | null
   /** What the pending compaction tells the summarizer, held while phase is compacting. */
   instructions: string | null
+  /** The goal reported before this compaction, shown on resume so it can be checked. */
+  goal: string | null
   /** Whether the compaction was handed to a queued /compact, which nothing can withdraw. */
   isQueued?: boolean
   /** The last steps of the flow, newest last, for /context-guard to show. */

@@ -1,12 +1,13 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { GuardSettings, GuardView } from '../types'
+import type { GuardSettings, GuardView, LogAppend } from '../types'
 import type { Reading } from './logic'
 import {
   DEFAULT_SETTINGS,
   EMPTY_VIEW,
   USAGE,
+  appendFromWrite,
   applyReading,
   compactInstructions,
   fileLink,
@@ -81,6 +82,8 @@ async function fail($: $, message: string): Promise<void> {
     logTurnId: null,
     nonce: null,
     instructions: null,
+    goal: null,
+    logAppend: null,
     message,
     isError: true,
   }))
@@ -106,6 +109,8 @@ async function startLogging($: $): Promise<void> {
     message: null,
     isError: false,
     instructions: null,
+    goal: null,
+    logAppend: null,
     isQueued: false,
   }))
   await note($, `press: nonce=${nonce}`)
@@ -154,6 +159,7 @@ async function finishLogging($: $, answer: string, isAnswered: boolean): Promise
     logTurnId: null,
     logPath: report.log,
     instructions: compactInstructions(report),
+    goal: report.goal,
     isQueued: false,
   }))
   await note($, 'log verified, compaction pending')
@@ -232,7 +238,7 @@ async function tryCompact($: $, instructions: string, nonce: string | null): Pro
 
 async function finishCompact($: $, before?: number, after?: number): Promise<void> {
   const sizes = before !== undefined && after !== undefined ? `（${before} → ${after} tokens）` : ''
-  const { logPath } = await read($, view)
+  const { logPath, goal, logAppend } = await read($, view)
   const { autoResume } = await read($, settings)
   const willResume = autoResume && logPath !== null
   await update($, view, old => ({
@@ -243,18 +249,18 @@ async function finishCompact($: $, before?: number, after?: number): Promise<voi
     isError: false,
   }))
   $.ui.toast(`context-guard：已写日志并压缩${sizes}`, { timeoutMs: 6000 })
-  if (willResume) await sendResume($, logPath)
+  if (willResume) await sendResume($, logPath, goal, logAppend)
 }
 
 /** Sends the log's recovery prompt as the person's next message; it runs once the session is idle. */
-async function sendResume($: $, logPath: string): Promise<void> {
-  const text = await $.fs.read(logPath).catch(async (err: unknown) => {
+async function sendResume($: $, logPath: string, goal: string | null, append?: LogAppend | null): Promise<void> {
+  const text = append?.path === logPath ? await $.fs.read(logPath).catch(async (err: unknown) => {
     await note($, `fs.read failed: ${String(err)}`)
     return null
-  })
-  await note($, `resume prompt queued (${text === null ? 'pointer' : 'from log'})`)
+  }) : null
+  await note($, 'resume prompt queued')
   // Not awaited: this may run inside the session.compact hook, and submit resolves only when the turn starts.
-  void $.prompt.submit({ text: resumePrompt(text, logPath), asUser: true }).catch(async (err: unknown) => {
+  void $.prompt.submit({ text: resumePrompt(text, logPath, goal, append), asUser: true }).catch(async (err: unknown) => {
     await note($, `resume prompt failed: ${String(err)}`)
   })
 }
@@ -270,6 +276,8 @@ async function cancel($: $): Promise<void> {
     ...old,
     phase: 'idle' as const,
     instructions: null,
+    goal: null,
+    logAppend: null,
     nonce: null,
     logTurnId: null,
     isQueued: false,
@@ -363,6 +371,20 @@ export const register: Register = on => {
       if (isOurs) await update($, view, old => ({ ...old, logTurnId: e.turnId }))
     }
     return next(e)
+  })
+
+  on('tool.call', { tool: ['Write', 'Edit'] }, async ($, e, next) => {
+    if (e.agentId !== undefined) return next(e)
+    const flow = await read($, view).catch(() => null)
+    const result = await next(e)
+    if (flow?.phase === 'logging' && flow.logTurnId !== null && flow.nonce !== null) {
+      const logAppend = result.isError || result.isReadOnly ? null : appendFromWrite(result.result)
+      // Recording evidence must never turn a completed file operation into a tool failure.
+      await update($, view, old => old.phase === 'logging' && old.nonce === flow.nonce && old.logTurnId === flow.logTurnId
+        ? { ...old, logAppend }
+        : old).catch(() => undefined)
+    }
+    return result
   })
 
   on('turn.complete', async ($, e, next) => {

@@ -1,4 +1,5 @@
 import { expect, mock, test } from 'claude-code/testing'
+import { throughSeven, eighth } from './fixtures/handoffs'
 import type { On } from 'claude-code'
 
 const LOG = '/home/user/project/logs/2026-10-09-demo.md'
@@ -7,6 +8,7 @@ const BAND = {
   component: 'AbovePrompt',
   props: {
     hasSurvey: false,
+    isCollapsed: false,
     isWorking: false,
     maxRows: 10,
     bodyColumns: 120,
@@ -15,7 +17,7 @@ const BAND = {
   },
 } as const
 
-const RECOVERY_LOG = '# 日志\n## 恢复会话\n> 下次粘贴以下内容：\n请阅读工作日志 Demo 继续工作。\n'
+const RECOVERY_LOG = '## 恢复会话\n上一轮目标\n## Compact 恢复节\n> 下次粘贴以下内容：\n当前目标：日志中的目标\n'
 
 type World = { percent: number; submitted: string[]; compacted: string[]; mtimeMs: number; isFile: boolean; busyFor: number; isSdk: boolean; queued: string[]; attempts: number; logText: string; compactWindow?: number }
 
@@ -53,6 +55,19 @@ function world(on: On, start: Partial<World> = {}): World {
     w.compacted.push(e.instructions ?? '')
     w.percent = 10
     return { messages: [{ role: 'user' as const, text: 'summary', toolUses: [] }], tokensBefore: 800, tokensAfter: 100 }
+  })
+  on('tool.call', { tool: 'Edit' }, (_$, e) => {
+    const originalFile = w.logText
+    w.logText = originalFile.replace(e.old_string, () => e.new_string)
+    return { result: { filePath: e.file_path, oldString: e.old_string, newString: e.new_string,
+      originalFile, replaceAll: false, userModified: false, structuredPatch: [] } }
+  })
+  on('tool.call', { tool: 'Write' }, (_$, e) => {
+    const originalFile = w.isFile ? w.logText : null
+    w.isFile = true
+    w.logText = e.content
+    return { result: { filePath: e.file_path, type: originalFile === null ? 'create' : 'update',
+      originalFile, content: e.content, structuredPatch: [] } }
   })
   on('fs.read' as never, (() => ({ value: w.logText })) as never)
   on('fs.stat', () => {
@@ -104,11 +119,13 @@ for (const surface of ['terminal', 'desktop'] as const) {
     await ui.press({ key: 'log-and-compact' })
     expect(w.submitted.length).toBe(1)
     const text = w.submitted[0] ?? ''
+    expect(text).toContain('## 恢复会话')
     expect(text).toContain('work-log-share')
     expect(text).toContain('<<<CONTEXT-GUARD')
     expect(await ui.find({ type: 'Text', text: '正在写工作日志' })).toBeDefined()
 
     await $.turn.start({ text, turnId: 't1' })
+    await $.tool.call({ tool: 'Write', file_path: LOG, content: w.logText + '\n## 恢复会话\n当前目标：日志中的目标' })
     await $.turn.complete(done('t1', reportFor(LOG)))
     await clock.advance(3000)
     await clock.settle()
@@ -121,11 +138,81 @@ for (const surface of ['terminal', 'desktop'] as const) {
     // The log's recovery prompt goes out as the next message.
     await clock.settle()
     expect(w.submitted.length).toBe(2)
-    expect(w.submitted[1]).toContain('请阅读工作日志 Demo 继续工作。')
+    expect(w.submitted[1]).toContain('压缩前报告的目标：做完 context-guard')
+    expect(w.submitted[1]).toContain('当前目标：日志中的目标')
+    expect(w.submitted[1]).not.toContain('上一轮目标')
     expect(w.submitted[1]).not.toContain('粘贴以下内容')
     await ui.unmount()
   })
 }
+
+for (const scenario of ['replay', 'unknown', 'no section', 'unobserved', 'new file', 'different path', 'changed after write'] as const) {
+  test(`resume from this write only: ${scenario}`, async ($, on) => {
+    const clock = mock.clock(on, { now: 4000 })
+    const w = world(on, { logText: throughSeven, isFile: scenario !== 'new file' })
+    await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+    await $.turn.complete(done('t0'))
+    const ui = await $.ui.mount({ plugin: 'context-guard', surface: 'terminal', ...BAND })
+    await ui.press({ key: 'log-and-compact' })
+    await $.turn.start({ text: w.submitted[0]!, turnId: 't1' })
+
+    if (scenario === 'new file') {
+      await $.tool.call({ tool: 'Write', file_path: LOG, content: '#### 恢复提示\n占位八' })
+    } else if (scenario === 'unobserved') {
+      w.logText += eighth
+    } else {
+      let suffix = eighth
+      if (scenario === 'unknown') suffix = eighth.replace('恢复 prompt', '下次接手')
+      if (scenario === 'no section') suffix = '\n## 交接八\n仅记录进度'
+      await $.tool.call({ tool: 'Edit', file_path: LOG, old_string: '占位七', new_string: '占位七' + suffix })
+    }
+    const reported = scenario === 'different path' ? '/tmp/other.md' : LOG
+    await $.turn.complete(done('t1', reportFor(reported)))
+    if (scenario === 'changed after write') w.logText += '\n别的写入'
+    await clock.advance(3000)
+    await clock.settle()
+    expect(w.submitted.length).toBe(2)
+    expect(w.submitted[1]).not.toContain('占位七')
+    if (scenario === 'replay' || scenario === 'new file') {
+      expect(w.submitted[1]).toContain('占位八')
+    } else {
+      expect(w.submitted[1]).toContain(`${reported} 末尾的恢复节`)
+      expect(w.submitted[1]).not.toContain('占位八')
+    }
+    await ui.unmount()
+  })
+}
+
+test('switching logs uses only the second press and its file', async ($, on) => {
+  const clock = mock.clock(on, { now: 4000 })
+  const w = world(on, { isFile: false })
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.turn.complete(done('initial'))
+  const ui = await $.ui.mount({ plugin: 'context-guard', surface: 'terminal', ...BAND })
+  await ui.press({ key: 'log-and-compact' })
+  await $.turn.start({ text: w.submitted[0]!, turnId: 'first' })
+  await $.tool.call({ tool: 'Write', file_path: LOG, content: '## 恢复会话\n第一份文件' })
+  await $.turn.complete(done('first', reportFor(LOG)))
+  await clock.advance(3000)
+  await clock.settle()
+  expect(w.submitted[1]).toContain('第一份文件')
+
+  w.percent = 80
+  w.mtimeMs = 8000
+  w.logText = throughSeven
+  const other = '/tmp/second.md'
+  await $.turn.complete(done('next'))
+  await ui.press({ key: 'log-and-compact' })
+  await $.turn.start({ text: w.submitted[2]!, turnId: 'second' })
+  await $.tool.call({ tool: 'Edit', file_path: other, old_string: '占位七', new_string: '占位七' + eighth })
+  await $.turn.complete(done('second', reportFor(other)))
+  await clock.advance(3000)
+  await clock.settle()
+  expect(w.submitted[3]).toContain('占位八')
+  expect(w.submitted[3]).not.toContain('第一份文件')
+  expect(w.submitted[3]).not.toContain('占位七')
+  await ui.unmount()
+})
 
 test('no compaction when the log file is missing', async ($, on) => {
   const clock = mock.clock(on, { now: 4000 })
@@ -384,5 +471,23 @@ test('取消 after /compact is queued sends no recovery prompt', async ($, on) =
   await clock.settle()
   expect(w.compacted.length).toBe(1)
   expect(w.submitted.length).toBe(1)
+  await ui.unmount()
+})
+
+test('a Windows log path runs the whole flow', async ($, on) => {
+  const clock = mock.clock(on, { now: 4000 })
+  const w = world(on, { isFile: false })
+  await $.session.start({ cwd: 'E:\\proj', surface: 'terminal', isInteractive: true })
+  await $.turn.complete(done('t0'))
+  const ui = await $.ui.mount({ plugin: 'context-guard', surface: 'terminal', ...BAND })
+  await ui.press({ key: 'log-and-compact' })
+  await $.turn.start({ text: w.submitted[0]!, turnId: 't1' })
+  const log = 'E:\\proj\\logs\\2026-12-20 工作日志.md'
+  await $.tool.call({ tool: 'Write', file_path: log, content: '## 恢复会话\n接着改 Windows 路径' })
+  await $.turn.complete(done('t1', reportFor(log)))
+  await clock.advance(3000)
+  await clock.settle()
+  expect(w.submitted.length).toBe(2)
+  expect(w.submitted[1]).toContain('接着改 Windows 路径')
   await ui.unmount()
 })

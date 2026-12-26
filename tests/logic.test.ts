@@ -6,6 +6,7 @@ import {
   applyReading,
   compactInstructions,
   fileLink,
+  appendFromWrite,
   resumePrompt,
   isCompactUnavailable,
   isReminderShown,
@@ -99,6 +100,16 @@ describe('report', () => {
     expect(parseReport('<<<CONTEXT-GUARD\nlog: logs/a.md\nCONTEXT-GUARD>>>')).toBe(null)
   })
 
+  test('reads Windows drive and UNC paths, with either line ending', () => {
+    const report = (log: string, eol: string) => parseReport(['<<<CONTEXT-GUARD', `log: ${log}`, 'goal: g', 'CONTEXT-GUARD>>>'].join(eol))
+    for (const eol of ['\n', '\r\n']) {
+      for (const log of ['E:\\proj\\logs\\2026-12-20 工作日志.md', 'E:/proj/logs/a.md', '\\\\host\\share\\a.md']) {
+        expect(report(log, eol)).toEqual({ log, goal: 'g', pending: '（未给出）' })
+      }
+      for (const log of ['logs\\a.md', 'E:a.md']) expect(report(log, eol)).toBe(null)
+    }
+  })
+
   test('the compaction names the log path', () => {
     const r = parseReport(answer)
     expect(r).not.toBe(null)
@@ -134,6 +145,8 @@ describe('compaction refusals', () => {
 })
 
 describe('resume', () => {
+  const path = '/a/b.md'
+  const fromNewFile = (text: string) => resumePrompt(text, path, null, { path, offset: 0, text })
   const log = [
     '# 日志',
     '## 总结',
@@ -148,7 +161,7 @@ describe('resume', () => {
   ].join('\n')
 
   test('sends the recovery section as written, without the paste note', () => {
-    const text = resumePrompt(log, '/a/b.md')
+    const text = fromNewFile(log)
     expect(text.startsWith('请阅读工作日志 /a/b.md 继续工作。\n下一步任务：\n- 写 README')).toBe(true)
     expect(text).not.toContain('粘贴以下内容')
     expect(text).not.toContain('做完了一半')
@@ -157,28 +170,77 @@ describe('resume', () => {
   })
 
   test('keeps the quoted lines that are the log\'s own words', () => {
-    const text = resumePrompt(`${log}\n> 约束：不要动 main 分支，只在 dev 上提交`, '/a/b.md')
+    const text = fromNewFile(`${log}\n> 约束：不要动 main 分支，只在 dev 上提交`)
     expect(text).toContain('> 约束：不要动 main 分支，只在 dev 上提交')
     expect(text).not.toContain('粘贴以下内容')
   })
 
+  for (const heading of ['## 恢复会话', '## 恢复节（compact）', '### Compact 恢复节（本轮）', '#### 恢复时先看这里']) {
+    test(`多次续写取最后一节：${heading}`, () => {
+      const text = fromNewFile(`${log}\n${heading}\n本轮目标`)
+      expect(text.startsWith('本轮目标\n')).toBe(true)
+      expect(text).not.toContain('写 README')
+    })
+  }
+
   test('a heading inside a code block does not end the section', () => {
-    const text = resumePrompt(`${log}\n\`\`\`bash\n# 先跑测试\nnpm test\n\`\`\`\n- 再提交`, '/a/b.md')
+    const text = fromNewFile(`${log}\n\`\`\`bash\n# 先跑测试\nnpm test\n\`\`\`\n- 再提交`)
     expect(text).toContain('# 先跑测试')
     expect(text).toContain('- 再提交')
   })
 
-  test('stops at the next section', () => {
-    expect(resumePrompt(`${log}\n## 附录\n别带上我`, '/a/b.md')).not.toContain('别带上我')
+  test('围栏内的标题不切换恢复节', () => {
+    const text = fromNewFile(`${log}\n~~~~md\n~~~\n## 恢复会话\n示例\n~~~~\n- 再提交`)
+    expect(text).toContain('- 写 README')
+    expect(text).toContain('## 恢复会话\n示例')
+    expect(text).toContain('- 再提交')
+  })
+
+  test('a new file with copied history and an unknown final handoff sends the pointer', () => {
+    expect(fromNewFile(`${log}\n## 最新交接\n### 下次接手\n本轮目标`)).toBe(resumePrompt(null, path))
   })
 
   test('points at the log when the section is missing or unreadable', () => {
-    expect(resumePrompt('# 只有标题', '/a/b.md')).toContain('/a/b.md')
-    expect(resumePrompt(null, '/a/b.md')).toContain('「恢复会话」')
+    expect(fromNewFile('# 只有标题')).toContain('/a/b.md')
+    const fallback = resumePrompt(null, path)
+    expect(resumePrompt(log, path)).toBe(fallback)
+    expect(fallback).toContain('末尾的恢复节')
+    expect(fromNewFile(`${log}\n## Compact 恢复节\n> 粘贴以下内容`)).toBe(fallback)
+  })
+
+  test('an open fence or partial old heading across the append boundary cannot supply a heading', () => {
+    for (const [before, added] of [
+      ['~~~md\n', '#### 恢复提示\n示例\n~~~'],
+      ['### 恢', '复提示\n示例'],
+    ] as const) {
+      expect(resumePrompt(before + added, path, null, { path, offset: before.length, text: added })).toBe(resumePrompt(null, path))
+    }
+  })
+
+  test('a rewrite, an omitted preimage and a staged write cannot prove an append', () => {
+    const write = { filePath: path, type: 'update', content: log }
+    expect(appendFromWrite({ ...write, originalFile: '先前版本' })).toBe(null)
+    expect(appendFromWrite({ ...write, originalFile: null })).toBe(null)
+    expect(appendFromWrite({ ...write, originalFile: '', staged: true })).toBe(null)
+  })
+
+  test('Edit can leave the final newline outside its replacement', () => {
+    const before = '上一轮\r\n'
+    const added = '#### 恢复提示\r\n本轮\r\n'
+    const receipt = appendFromWrite({
+      filePath: path, originalFile: before, oldString: '上一轮', newString: '上一轮\r\n#### 恢复提示\r\n本轮',
+    })
+    expect(receipt).toEqual({ path, offset: before.length, text: added })
+    expect(resumePrompt(before + added, path, null, receipt)).toContain('本轮')
   })
 
   test('the band link escapes spaces and brackets', () => {
     expect(fileLink('/x/2026 日志 (a).md')).toBe('[2026 日志 (a).md](file:///x/2026%20%E6%97%A5%E5%BF%97%20%28a%29.md)')
+  })
+
+  test('links Windows drive and UNC paths', () => {
+    expect(fileLink('E:\\p q\\a.md')).toBe('[a.md](file:///E:/p%20q/a.md)')
+    expect(fileLink('\\\\host\\share\\a.md')).toBe('[a.md](file://host/share/a.md)')
   })
 })
 
